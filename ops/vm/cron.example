@@ -1,0 +1,5 @@
+# auth check every 5 minutes
+*/5 * * * * API_BASE_URL=http://127.0.0.1:8000 /opt/notebooklm/ops/vm/auth_monitor.sh >> /var/log/notebooklm-auth.log 2>&1
+
+# token refresh every 4 hours
+0 */4 * * * API_BASE_URL=http://127.0.0.1:8000 /opt/notebooklm/ops/vm/auth_refresh.sh >> /var/log/notebooklm-auth.log 2>&1

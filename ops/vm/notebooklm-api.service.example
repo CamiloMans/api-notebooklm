@@ -1,0 +1,20 @@
+[Unit]
+Description=NotebookLM Local API
+After=network.target
+
+[Service]
+Type=simple
+User=ubuntu
+WorkingDirectory=/opt/notebooklm
+Environment=API_HOST=0.0.0.0
+Environment=API_PORT=8000
+# Use one auth strategy:
+# 1) File auth (recommended): ~/.notebooklm/storage_state.json
+# 2) Env auth (requires restart when rotating):
+# Environment=NOTEBOOKLM_AUTH_JSON={...}
+ExecStart=/opt/notebooklm/ops/vm/run_notebooklm_api.sh
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

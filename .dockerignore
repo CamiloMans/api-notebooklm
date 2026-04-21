@@ -1,0 +1,12 @@
+ops/
+api-client/
+notebooklm-py/
+tests/
+.venv/
+__pycache__/
+*.pyc
+*.log
+*.err.log
+*.out.log
+.env*
+.git/
