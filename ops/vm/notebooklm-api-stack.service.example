@@ -8,6 +8,7 @@ Requires=docker.service
 Type=oneshot
 RemainAfterExit=yes
 Environment=GCP_PROJECT_ID=myma-496119
+Environment=CLOUDSDK_CONFIG=/run/gcloud-api-notebooklm
 Environment=IMAGE_TAG=REPLACE_WITH_GIT_SHA
 Environment=NOTEBOOKLM_ROOT=/opt/api-notebooklm
 ExecStart=/opt/api-notebooklm/ops/vm/start_stack.sh
