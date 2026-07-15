@@ -7,25 +7,33 @@ from any client without using Streamlit directly.
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
+import logging
 import os
+import re
 import shutil
 import tempfile
 from pathlib import Path
 from typing import Any, Literal
 
-from fastapi import FastAPI, File, Form, Header, HTTPException, UploadFile
+from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
+from supabase import Client, create_client
 
 from notebooklm import (
     AuthError,
     AuthTokens,
+    ChatError,
     ChatGoal,
     ChatMode,
+    ChatResponseParseError,
     ChatResponseLength,
+    NetworkError,
     NotebookLMClient,
+    NotebookLMError,
     RPCError,
     SharePermission,
     ShareViewLevel,
@@ -33,11 +41,183 @@ from notebooklm import (
     SourceTimeoutError,
 )
 from notebooklm.auth import MINIMUM_REQUIRED_COOKIES, _is_allowed_auth_domain, fetch_tokens
+from notebooklm._chat import api as notebooklm_chat_api
 from notebooklm.paths import get_storage_path
 from notebooklm.types import source_status_to_str
+from notebook_auth_store import (
+    decrypt_payload,
+    load_credentials,
+    mark_credentials_status,
+    store_credentials,
+    touch_last_used,
+)
 
 
 NOTEBOOK_AUTH_HEADER = "X-NotebookLM-Auth"
+NOTEBOOK_USER_JWT_HEADER = "X-Myma-User-JWT"
+SUPABASE_URL = os.getenv("SUPABASE_URL", "").strip()
+SUPABASE_KEY = (
+    os.getenv("SUPABASE_KEY", "").strip()
+    or os.getenv("SUPABASE_SERVICE_ROLE_KEY", "").strip()
+)
+_SUPABASE_CLIENT: Client | None = None
+logger = logging.getLogger(__name__)
+logger.setLevel(logging.INFO)
+
+CHAT_EMPTY_ANSWER_RECOVERY_DELAYS_SECONDS = (0.0, 0.75, 1.5)
+
+_ORIGINAL_PARSE_STREAMING_CHAT_RESPONSE = notebooklm_chat_api.parse_streaming_chat_response
+_SAFE_FRAME_TAG_PATTERN = re.compile(r"^[A-Za-z0-9_.-]{1,40}$")
+
+
+def _safe_frame_tag(value: Any) -> str:
+    """Return protocol frame tag when safe, otherwise a generic label."""
+    if isinstance(value, str) and _SAFE_FRAME_TAG_PATTERN.fullmatch(value):
+        return value
+    return "other"
+
+
+def _shape_name(value: Any) -> str:
+    """Return content-free JSON shape name."""
+    if value is None:
+        return "null"
+    if isinstance(value, bool):
+        return "boolean"
+    if isinstance(value, list):
+        return "list"
+    if isinstance(value, dict):
+        return "object"
+    if isinstance(value, str):
+        return "string"
+    if isinstance(value, (int, float)):
+        return "number"
+    return "other"
+
+
+def _summarize_stream_response_structure(response_text: str) -> dict[str, Any]:
+    """Return content-free structural diagnostics for a streamed chat response."""
+    normalized = response_text or ""
+    has_anti_xssi_prefix = normalized.startswith(")]}'")
+    if has_anti_xssi_prefix:
+        normalized = normalized[4:]
+
+    lines = normalized.strip().splitlines() if normalized.strip() else []
+    line_types = {
+        "empty": 0,
+        "length_prefix": 0,
+        "json_list": 0,
+        "json_object": 0,
+        "json_scalar": 0,
+        "non_json": 0,
+    }
+    frame_types = {"wrb.fr": 0, "er": 0, "other": 0}
+    frame_tag_counts: dict[str, int] = {}
+    null_wrb_frame_shapes: list[list[str]] = []
+    inner_payload_types = {
+        "json_list": 0,
+        "json_other": 0,
+        "non_json": 0,
+        "null": 0,
+        "other": 0,
+    }
+
+    for raw_line in lines:
+        line = raw_line.strip()
+        if not line:
+            line_types["empty"] += 1
+            continue
+        if line.isdigit():
+            line_types["length_prefix"] += 1
+            continue
+
+        try:
+            decoded = json.loads(line)
+        except json.JSONDecodeError:
+            line_types["non_json"] += 1
+            continue
+
+        if isinstance(decoded, list):
+            line_types["json_list"] += 1
+            for frame in decoded:
+                if not isinstance(frame, list) or not frame:
+                    continue
+                tag = frame[0]
+                safe_tag = _safe_frame_tag(tag)
+                frame_tag_counts[safe_tag] = frame_tag_counts.get(safe_tag, 0) + 1
+                if tag == "wrb.fr":
+                    frame_types["wrb.fr"] += 1
+                    inner_payload = frame[2] if len(frame) > 2 else None
+                    if inner_payload is None:
+                        inner_payload_types["null"] += 1
+                        null_wrb_frame_shapes.append([_shape_name(item) for item in frame[:8]])
+                    elif isinstance(inner_payload, str):
+                        try:
+                            inner_decoded = json.loads(inner_payload)
+                        except json.JSONDecodeError:
+                            inner_payload_types["non_json"] += 1
+                        else:
+                            inner_type = "json_list" if isinstance(inner_decoded, list) else "json_other"
+                            inner_payload_types[inner_type] += 1
+                    else:
+                        inner_payload_types["other"] += 1
+                elif tag == "er":
+                    frame_types["er"] += 1
+                else:
+                    frame_types["other"] += 1
+        elif isinstance(decoded, dict):
+            line_types["json_object"] += 1
+        else:
+            line_types["json_scalar"] += 1
+
+    return {
+        "total_characters": len(response_text or ""),
+        "total_lines": len(lines),
+        "has_anti_xssi_prefix": has_anti_xssi_prefix,
+        "line_types": line_types,
+        "frame_types": frame_types,
+        "frame_tag_counts": frame_tag_counts,
+        "inner_payload_types": inner_payload_types,
+        "null_wrb_frame_shapes": null_wrb_frame_shapes,
+    }
+
+
+def _parse_streaming_chat_response_with_diagnostics(response_text: str) -> Any:
+    """Attach safe wire diagnostics when notebooklm-py cannot parse a stream."""
+    try:
+        return _ORIGINAL_PARSE_STREAMING_CHAT_RESPONSE(response_text)
+    except ChatResponseParseError as exc:
+        diagnostics = _summarize_stream_response_structure(response_text)
+        setattr(exc, "stream_diagnostics", diagnostics)
+        logger.error(
+            "NotebookLM chat stream parse failure: %s",
+            json.dumps(diagnostics, sort_keys=True),
+        )
+        raise
+
+
+notebooklm_chat_api.parse_streaming_chat_response = _parse_streaming_chat_response_with_diagnostics
+
+
+def _tagged_section_characters(text: str, tag: str) -> int:
+    """Count characters inside a simple XML-like section without logging content."""
+    start_marker = f"<{tag}>"
+    end_marker = f"</{tag}>"
+    _, separator, remainder = text.partition(start_marker)
+    if not separator:
+        return 0
+    section, separator, _ = remainder.partition(end_marker)
+    if not separator:
+        return 0
+    return len(section.strip())
+
+
+def _build_chat_request_metrics(question: str) -> dict[str, int]:
+    """Build safe character-count metrics for chat requests from the Adenda flow."""
+    return {
+        "question_characters": len(question),
+        "requerimiento_characters": _tagged_section_characters(question, "REQUERIMIENTO"),
+        "encuadre_characters": _tagged_section_characters(question, "ENCUADRE"),
+    }
 
 
 class CreateNotebookRequest(BaseModel):
@@ -204,9 +384,11 @@ def _source_payload(source: Any) -> dict[str, Any]:
     }
 
 
-def _auth_source(header_auth: str | None = None) -> str:
-    """Detect current auth source used by notebooklm-py precedence."""
-    if header_auth and header_auth.strip():
+def _auth_source(notebook_auth: dict[str, Any] | None = None) -> str:
+    """Detect the auth source used by this request."""
+    if _is_stored_notebook_credentials_payload(notebook_auth):
+        return "stored"
+    if notebook_auth:
         return "header"
     if os.environ.get("NOTEBOOKLM_AUTH_JSON", "").strip():
         return "env"
@@ -219,7 +401,7 @@ def _auth_error_detail(message: str) -> dict[str, Any]:
         "error_type": "authentication_error",
         "reauth_required": True,
         "message": message,
-        "next_step": "Run '.\\run_notebooklm_login.ps1' (or '.\\.venv\\Scripts\\notebooklm.exe login') and complete browser login.",
+        "next_step": f"Envia {NOTEBOOK_USER_JWT_HEADER} con credenciales sincronizadas o valida cookies NotebookLM para obtener {NOTEBOOK_AUTH_HEADER}.",
     }
 
 
@@ -542,27 +724,230 @@ def _build_compact_auth_payload_from_storage(storage_state: dict[str, Any]) -> t
     return payload, missing_required
 
 
-async def _create_client_from_header_auth(
-    header_auth: str | None,
+def get_supabase_client() -> Client:
+    """Return a singleton Supabase client for user-scoped NotebookLM credentials."""
+    global _SUPABASE_CLIENT
+    if _SUPABASE_CLIENT is None:
+        if not SUPABASE_URL or not SUPABASE_KEY:
+            raise RuntimeError("SUPABASE_URL/SUPABASE_KEY no configurados.")
+        _SUPABASE_CLIENT = create_client(SUPABASE_URL, SUPABASE_KEY)
+    return _SUPABASE_CLIENT
+
+
+def _resolve_user_id_from_jwt(
+    raw_jwt: str | None,
+    *,
+    raise_if_missing: bool,
+) -> str | None:
+    """Validate a Myma Supabase JWT and return its user id."""
+    normalized_jwt = (raw_jwt or "").strip()
+    if normalized_jwt.lower().startswith("bearer "):
+        normalized_jwt = normalized_jwt.split(" ", 1)[1].strip()
+
+    if not normalized_jwt:
+        if raise_if_missing:
+            raise HTTPException(
+                status_code=401,
+                detail=f"Falta header {NOTEBOOK_USER_JWT_HEADER} valido.",
+            )
+        return None
+
+    try:
+        user_response = get_supabase_client().auth.get_user(normalized_jwt)
+        user = getattr(user_response, "user", None)
+        user_id = str(getattr(user, "id", "") or "").strip()
+    except RuntimeError as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+    except HTTPException:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(
+            status_code=401,
+            detail="No fue posible validar la sesion del usuario.",
+        ) from exc
+
+    if not user_id:
+        raise HTTPException(
+            status_code=401,
+            detail="No fue posible identificar al usuario autenticado.",
+        )
+    return user_id
+
+
+def _is_stored_notebook_credentials_payload(notebook_auth: dict[str, Any] | None) -> bool:
+    return bool(
+        isinstance(notebook_auth, dict)
+        and str(notebook_auth.get("_credentials_source") or "").strip() == "stored"
+        and str(notebook_auth.get("_credentials_user_id") or "").strip()
+    )
+
+
+def _stored_notebook_credentials_user_id(notebook_auth: dict[str, Any] | None) -> str:
+    if not _is_stored_notebook_credentials_payload(notebook_auth):
+        return ""
+    return str(notebook_auth.get("_credentials_user_id") or "").strip()
+
+
+def _touch_stored_notebook_credentials(notebook_auth: dict[str, Any] | None) -> None:
+    user_id = _stored_notebook_credentials_user_id(notebook_auth)
+    if not user_id:
+        return
+    try:
+        touch_last_used(get_supabase_client(), user_id)
+    except Exception as exc:  # noqa: BLE001
+        print(f"[notebook-auth] No se pudo actualizar last_used_at para {user_id}: {exc}")
+
+
+def _is_notebook_auth_failure(exc: Exception) -> bool:
+    if isinstance(exc, AuthError):
+        return True
+
+    message = str(exc).strip().lower()
+    if not message:
+        return False
+
+    auth_markers = (
+        "accounts.google.com",
+        "auth notebooklm",
+        "cookie sid",
+        "cookies notebooklm",
+        "expirada",
+        "expired",
+        "failed to fetch tokens",
+        "invalid notebooklm credentials",
+        "login",
+        "no fue posible validar la sesion",
+        "no incluye la cookie sid",
+        "sesion notebooklm",
+        "unauthorized",
+    )
+    return any(marker in message for marker in auth_markers)
+
+
+def _mark_stored_notebook_credentials_failure(
+    notebook_auth: dict[str, Any] | None,
+    exc: Exception,
+) -> None:
+    user_id = _stored_notebook_credentials_user_id(notebook_auth)
+    if not user_id:
+        return
+
+    message = str(exc).strip() or exc.__class__.__name__
+    next_status = "expired" if _is_notebook_auth_failure(exc) else "valid"
+    try:
+        mark_credentials_status(
+            get_supabase_client(),
+            user_id,
+            status=next_status,
+            last_error=message,
+            increment_failure=True,
+            event_type="operation_failure",
+            event_source="notebook_operation",
+            event_ok=False,
+        )
+    except Exception as mark_exc:  # noqa: BLE001
+        print(f"[notebook-auth] No se pudo actualizar estado de credenciales para {user_id}: {mark_exc}")
+
+
+def _decode_stored_notebook_auth_payload(row: dict[str, Any], user_id: str) -> dict[str, Any]:
+    """Decrypt a stored NotebookLM credential row and tag it as user-scoped auth."""
+    payload = decrypt_payload(str(row.get("payload_enc") or ""))
+    if not isinstance(payload, dict):
+        raise ValueError("Las credenciales NotebookLM guardadas tienen un formato invalido.")
+    normalized_payload = _normalize_compact_auth_payload(payload)
+    normalized_payload["_credentials_source"] = "stored"
+    normalized_payload["_credentials_user_id"] = user_id
+    return normalized_payload
+
+
+def get_notebook_auth_payload(
+    x_notebooklm_auth: str | None = Header(default=None, alias=NOTEBOOK_AUTH_HEADER),
+    x_myma_user_jwt: str | None = Header(default=None, alias=NOTEBOOK_USER_JWT_HEADER),
+) -> dict[str, Any] | None:
+    """Resolve NotebookLM auth, preferring stored credentials for the Myma user JWT."""
+    has_explicit_auth = bool(x_notebooklm_auth and x_notebooklm_auth.strip())
+    user_id: str | None = None
+
+    if x_myma_user_jwt and x_myma_user_jwt.strip():
+        try:
+            user_id = _resolve_user_id_from_jwt(x_myma_user_jwt, raise_if_missing=False)
+        except HTTPException:
+            if not has_explicit_auth:
+                raise
+
+    if user_id:
+        try:
+            credentials_row = load_credentials(get_supabase_client(), user_id)
+        except HTTPException:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            raise HTTPException(
+                status_code=500,
+                detail=f"No se pudieron cargar las credenciales NotebookLM del usuario: {exc}",
+            ) from exc
+
+        if credentials_row and str(credentials_row.get("status") or "").strip() == "valid":
+            try:
+                return _decode_stored_notebook_auth_payload(credentials_row, user_id)
+            except ValueError as exc:
+                raise HTTPException(
+                    status_code=500,
+                    detail=f"No se pudieron decodificar las credenciales NotebookLM guardadas: {exc}",
+                ) from exc
+            except Exception as exc:  # noqa: BLE001
+                raise HTTPException(
+                    status_code=500,
+                    detail=f"No se pudo abrir el almacenamiento cifrado de NotebookLM: {exc}",
+                ) from exc
+
+    if has_explicit_auth:
+        try:
+            return _normalize_compact_auth_payload(_base64url_decode_to_json(x_notebooklm_auth or ""))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    return None
+
+
+async def _create_client_from_notebook_auth(
+    notebook_auth: dict[str, Any] | None,
     timeout: float | None = None,
 ) -> NotebookLMClient:
-    """Create NotebookLM client from per-request header auth. Server-side storage disabled."""
+    """Create NotebookLM client from per-request auth. Server-side file storage disabled."""
     resolved_timeout = timeout if timeout is not None else 30.0
-    if not (header_auth and header_auth.strip()):
+    if not notebook_auth:
         raise HTTPException(
             status_code=401,
             detail=_auth_error_detail(
-                f"Falta header {NOTEBOOK_AUTH_HEADER}. Pega y valida cookies en la UI antes de continuar."
+                f"Falta {NOTEBOOK_USER_JWT_HEADER} con credenciales sincronizadas o header {NOTEBOOK_AUTH_HEADER}."
             ),
         )
-    auth_payload = _normalize_compact_auth_payload(_base64url_decode_to_json(header_auth))
-    csrf_token, session_id = await fetch_tokens(auth_payload["cookies"])
+
+    try:
+        auth_payload = _normalize_compact_auth_payload(notebook_auth)
+        csrf_token, session_id = await fetch_tokens(auth_payload["cookies"])
+        _touch_stored_notebook_credentials(notebook_auth)
+    except Exception as exc:  # noqa: BLE001
+        _mark_stored_notebook_credentials_failure(notebook_auth, exc)
+        raise
+
     auth = AuthTokens(
         cookies=dict(auth_payload["cookies"]),
         csrf_token=csrf_token,
         session_id=session_id,
     )
     return NotebookLMClient(auth, timeout=resolved_timeout)
+
+
+async def _create_client_from_header_auth(
+    header_auth: str | None,
+    timeout: float | None = None,
+) -> NotebookLMClient:
+    """Backward-compatible helper for tests and legacy callers."""
+    if not (header_auth and header_auth.strip()):
+        return await _create_client_from_notebook_auth(None, timeout=timeout)
+    auth_payload = _normalize_compact_auth_payload(_base64url_decode_to_json(header_auth))
+    return await _create_client_from_notebook_auth(auth_payload, timeout=timeout)
 
 
 def _to_http_error(exc: Exception) -> HTTPException:
@@ -578,7 +963,7 @@ def _to_http_error(exc: Exception) -> HTTPException:
             return HTTPException(
                 status_code=401,
                 detail=_auth_error_detail(
-                    "No hay sesion autenticada. Ejecuta `notebooklm login` y vuelve a intentar."
+                    "No hay sesion autenticada. Sincroniza cookies NotebookLM y vuelve a intentar."
                 ),
             )
         return HTTPException(
@@ -590,7 +975,7 @@ def _to_http_error(exc: Exception) -> HTTPException:
         return HTTPException(
             status_code=401,
             detail=_auth_error_detail(
-                "La sesion de NotebookLM expiro o no es valida. Ejecuta `notebooklm login` nuevamente."
+                "La sesion de NotebookLM expiro o no es valida. Vuelve a sincronizar cookies NotebookLM."
             ),
         )
 
@@ -609,6 +994,55 @@ def _to_http_error(exc: Exception) -> HTTPException:
             detail={
                 "error_type": "source_processing_error",
                 "message": "NotebookLM no pudo procesar la fuente.",
+            },
+        )
+
+    if isinstance(exc, ChatResponseParseError):
+        detail: dict[str, Any] = {
+            "error_type": "chat_response_parse_error",
+            "message": message,
+            "retryable": True,
+        }
+        stream_diagnostics = getattr(exc, "stream_diagnostics", None)
+        if isinstance(stream_diagnostics, dict):
+            detail["stream_diagnostics"] = stream_diagnostics
+        return HTTPException(
+            status_code=502,
+            detail=detail,
+        )
+
+    if isinstance(exc, ChatError):
+        if _looks_like_auth_error(message):
+            return HTTPException(
+                status_code=401,
+                detail=_auth_error_detail(message),
+            )
+        if "rate limit" in lower or "too many requests" in lower:
+            return HTTPException(
+                status_code=429,
+                detail={
+                    "error_type": "chat_rate_limited",
+                    "message": message,
+                    "retryable": True,
+                },
+                headers={"Retry-After": "5"},
+            )
+        return HTTPException(
+            status_code=502,
+            detail={
+                "error_type": "chat_error",
+                "message": message,
+                "retryable": True,
+            },
+        )
+
+    if isinstance(exc, NetworkError):
+        return HTTPException(
+            status_code=503,
+            detail={
+                "error_type": "notebooklm_network_error",
+                "message": message,
+                "retryable": True,
             },
         )
 
@@ -639,6 +1073,16 @@ def _to_http_error(exc: Exception) -> HTTPException:
             detail={"error_type": "configuration_error", "message": message},
         )
 
+    if isinstance(exc, NotebookLMError):
+        return HTTPException(
+            status_code=502,
+            detail={
+                "error_type": "notebooklm_error",
+                "message": message,
+                "retryable": True,
+            },
+        )
+
     return HTTPException(
         status_code=500,
         detail={"error_type": "unexpected_error", "message": message},
@@ -652,7 +1096,10 @@ async def health() -> dict[str, Any]:
 
 
 @app.post("/auth/validate-cookies")
-async def validate_cookies(body: ValidateCookiesRequest) -> dict[str, Any]:
+async def validate_cookies(
+    body: ValidateCookiesRequest,
+    x_myma_user_jwt: str | None = Header(default=None, alias=NOTEBOOK_USER_JWT_HEADER),
+) -> dict[str, Any]:
     """Validate pasted cookies and return compact auth payload for future requests."""
     try:
         storage_state, format_detected = _normalize_storage_state_from_text(body.cookies_text)
@@ -675,6 +1122,13 @@ async def validate_cookies(body: ValidateCookiesRequest) -> dict[str, Any]:
             }
 
         await fetch_tokens(auth_payload["cookies"])
+        credentials_stored = False
+        if x_myma_user_jwt and x_myma_user_jwt.strip():
+            user_id = _resolve_user_id_from_jwt(x_myma_user_jwt, raise_if_missing=True)
+            if user_id:
+                store_credentials(get_supabase_client(), user_id, auth_payload, status="valid")
+                credentials_stored = True
+
         return {
             "ok": True,
             "message": "Cookies validas para NotebookLM.",
@@ -683,6 +1137,7 @@ async def validate_cookies(body: ValidateCookiesRequest) -> dict[str, Any]:
             "selected_cookie_names": auth_payload["cookie_names"],
             "missing_required_cookies": [],
             "token_fetch_ok": True,
+            "credentials_stored": credentials_stored,
             "auth_payload": auth_payload,
         }
     except Exception as exc:  # noqa: BLE001
@@ -701,14 +1156,14 @@ async def validate_cookies(body: ValidateCookiesRequest) -> dict[str, Any]:
 
 @app.get("/auth/check")
 async def auth_check(
-    x_notebooklm_auth: str | None = Header(default=None, alias=NOTEBOOK_AUTH_HEADER),
+    notebook_auth: dict[str, Any] | None = Depends(get_notebook_auth_payload),
 ) -> dict[str, Any]:
     """Validate authentication and connectivity."""
     try:
-        async with await _create_client_from_header_auth(x_notebooklm_auth) as client:
+        async with await _create_client_from_notebook_auth(notebook_auth) as client:
             notebooks = await client.notebooks.list()
 
-        auth_source = _auth_source(x_notebooklm_auth)
+        auth_source = _auth_source(notebook_auth)
         return {
             "ok": True,
             "auth_source": auth_source,
@@ -722,14 +1177,14 @@ async def auth_check(
 
 @app.post("/auth/refresh")
 async def auth_refresh(
-    x_notebooklm_auth: str | None = Header(default=None, alias=NOTEBOOK_AUTH_HEADER),
+    notebook_auth: dict[str, Any] | None = Depends(get_notebook_auth_payload),
 ) -> dict[str, Any]:
     """Refresh CSRF/session tokens without re-running browser login."""
     try:
-        async with await _create_client_from_header_auth(x_notebooklm_auth) as client:
+        async with await _create_client_from_notebook_auth(notebook_auth) as client:
             tokens = await client.refresh_auth()
 
-        auth_source = _auth_source(x_notebooklm_auth)
+        auth_source = _auth_source(notebook_auth)
         return {
             "ok": True,
             "refreshed": True,
@@ -744,11 +1199,11 @@ async def auth_refresh(
 
 @app.get("/notebooks")
 async def list_notebooks(
-    x_notebooklm_auth: str | None = Header(default=None, alias=NOTEBOOK_AUTH_HEADER),
+    notebook_auth: dict[str, Any] | None = Depends(get_notebook_auth_payload),
 ) -> dict[str, Any]:
     """List notebooks available in the authenticated account."""
     try:
-        async with await _create_client_from_header_auth(x_notebooklm_auth) as client:
+        async with await _create_client_from_notebook_auth(notebook_auth) as client:
             notebooks = await client.notebooks.list()
 
         payload = [{"id": nb.id, "title": nb.title} for nb in notebooks]
@@ -760,11 +1215,11 @@ async def list_notebooks(
 @app.post("/notebooks")
 async def create_notebook(
     body: CreateNotebookRequest,
-    x_notebooklm_auth: str | None = Header(default=None, alias=NOTEBOOK_AUTH_HEADER),
+    notebook_auth: dict[str, Any] | None = Depends(get_notebook_auth_payload),
 ) -> dict[str, Any]:
     """Create a new notebook."""
     try:
-        async with await _create_client_from_header_auth(x_notebooklm_auth) as client:
+        async with await _create_client_from_notebook_auth(notebook_auth) as client:
             notebook = await client.notebooks.create(body.title)
 
         return {
@@ -778,11 +1233,11 @@ async def create_notebook(
 @app.get("/notebooks/{notebook_id}/sources")
 async def list_sources(
     notebook_id: str,
-    x_notebooklm_auth: str | None = Header(default=None, alias=NOTEBOOK_AUTH_HEADER),
+    notebook_auth: dict[str, Any] | None = Depends(get_notebook_auth_payload),
 ) -> dict[str, Any]:
     """List notebook sources."""
     try:
-        async with await _create_client_from_header_auth(x_notebooklm_auth) as client:
+        async with await _create_client_from_notebook_auth(notebook_auth) as client:
             sources = await client.sources.list(notebook_id)
 
         return {"ok": True, "items": [_source_payload(src) for src in sources]}
@@ -794,11 +1249,11 @@ async def list_sources(
 async def add_source_url(
     notebook_id: str,
     body: AddUrlRequest,
-    x_notebooklm_auth: str | None = Header(default=None, alias=NOTEBOOK_AUTH_HEADER),
+    notebook_auth: dict[str, Any] | None = Depends(get_notebook_auth_payload),
 ) -> dict[str, Any]:
     """Add URL source to a notebook."""
     try:
-        async with await _create_client_from_header_auth(x_notebooklm_auth) as client:
+        async with await _create_client_from_notebook_auth(notebook_auth) as client:
             source = await client.sources.add_url(
                 notebook_id,
                 body.url,
@@ -816,7 +1271,7 @@ async def add_source_file(
     notebook_id: str,
     file: UploadFile = File(...),
     wait_timeout: float = Form(300.0),
-    x_notebooklm_auth: str | None = Header(default=None, alias=NOTEBOOK_AUTH_HEADER),
+    notebook_auth: dict[str, Any] | None = Depends(get_notebook_auth_payload),
 ) -> dict[str, Any]:
     """Upload and add file source to a notebook."""
     if wait_timeout <= 0:
@@ -845,7 +1300,7 @@ async def add_source_file(
                     break
                 temp_file.write(chunk)
 
-        async with await _create_client_from_header_auth(x_notebooklm_auth) as client:
+        async with await _create_client_from_notebook_auth(notebook_auth) as client:
             source = await client.sources.add_file(
                 notebook_id,
                 temp_path,
@@ -862,21 +1317,150 @@ async def add_source_file(
             shutil.rmtree(temp_dir, ignore_errors=True)
 
 
+def _normalize_chat_question(value: str) -> str:
+    """Normalize a chat question for exact history matching."""
+    return " ".join(value.split()).casefold()
+
+
+async def _recover_chat_answer_from_history(
+    client: NotebookLMClient,
+    *,
+    notebook_id: str,
+    question: str,
+    conversation_id: str | None,
+) -> str:
+    """Recover an answer that was persisted despite an empty streamed response.
+
+    NotebookLM can record a completed turn while its streamed response contains
+    no extractable answer. Polling the same conversation avoids submitting the
+    question again and therefore avoids duplicate turns.
+    """
+    normalized_conversation_id = str(conversation_id or "").strip()
+    if not normalized_conversation_id:
+        return ""
+
+    normalized_question = _normalize_chat_question(question)
+    for delay_seconds in CHAT_EMPTY_ANSWER_RECOVERY_DELAYS_SECONDS:
+        if delay_seconds:
+            await asyncio.sleep(delay_seconds)
+
+        try:
+            history = await client.chat.get_history(
+                notebook_id,
+                limit=4,
+                conversation_id=normalized_conversation_id,
+            )
+        except NotebookLMError as exc:
+            logger.warning(
+                "No se pudo consultar el historial para recuperar una respuesta vacia: %s",
+                exc,
+            )
+            continue
+
+        for history_question, history_answer in reversed(history):
+            if _normalize_chat_question(str(history_question)) != normalized_question:
+                continue
+            answer = str(history_answer or "").strip()
+            if answer:
+                logger.info(
+                    "Respuesta de chat recuperada desde el historial (notebook=%s)",
+                    notebook_id,
+                )
+                return answer
+
+    return ""
+
+
+async def _recover_chat_answer_after_parse_error(
+    client: NotebookLMClient,
+    *,
+    notebook_id: str,
+    question: str,
+    conversation_id: str | None,
+) -> tuple[str, str | None]:
+    """Recover a server-persisted answer after streamed response parsing failed."""
+    resolved_conversation_id = str(conversation_id or "").strip() or None
+    if resolved_conversation_id is None:
+        try:
+            resolved_conversation_id = await client.chat.get_conversation_id(notebook_id)
+        except NotebookLMError as exc:
+            logger.warning(
+                "No se pudo resolver conversation_id tras error de parseo: %s",
+                exc,
+            )
+            return "", None
+
+    answer = await _recover_chat_answer_from_history(
+        client,
+        notebook_id=notebook_id,
+        question=question,
+        conversation_id=resolved_conversation_id,
+    )
+    return answer, resolved_conversation_id
+
+
 @app.post("/notebooks/{notebook_id}/chat")
 async def ask(
     notebook_id: str,
     body: AskRequest,
-    x_notebooklm_auth: str | None = Header(default=None, alias=NOTEBOOK_AUTH_HEADER),
+    notebook_auth: dict[str, Any] | None = Depends(get_notebook_auth_payload),
 ) -> dict[str, Any]:
     """Ask a question against a notebook and optional conversation."""
     try:
         final_question = body.resolved_question()
         final_conversation_id = body.resolved_conversation_id()
-        async with await _create_client_from_header_auth(x_notebooklm_auth) as client:
-            result = await client.chat.ask(
-                notebook_id,
-                final_question,
-                conversation_id=final_conversation_id,
+        request_metrics = _build_chat_request_metrics(final_question)
+        logger.info(
+            "NotebookLM chat request metrics: %s",
+            json.dumps(
+                {
+                    **request_metrics,
+                    "has_conversation_id": bool(final_conversation_id),
+                },
+                sort_keys=True,
+            ),
+        )
+        async with await _create_client_from_notebook_auth(notebook_auth) as client:
+            result = None
+            resolved_conversation_id = final_conversation_id
+            try:
+                result = await client.chat.ask(
+                    notebook_id,
+                    final_question,
+                    conversation_id=final_conversation_id,
+                )
+            except ChatResponseParseError:
+                answer, resolved_conversation_id = await _recover_chat_answer_after_parse_error(
+                    client,
+                    notebook_id=notebook_id,
+                    question=final_question,
+                    conversation_id=final_conversation_id,
+                )
+                if not answer:
+                    raise
+                logger.warning(
+                    "Respuesta recuperada desde historial tras error de parseo (notebook=%s)",
+                    notebook_id,
+                )
+            else:
+                resolved_conversation_id = result.conversation_id
+                answer = str(result.answer or "").strip()
+                if not answer:
+                    answer = await _recover_chat_answer_from_history(
+                        client,
+                        notebook_id=notebook_id,
+                        question=final_question,
+                        conversation_id=result.conversation_id,
+                    )
+
+        if not answer:
+            raise HTTPException(
+                status_code=502,
+                detail={
+                    "error_type": "notebooklm_empty_answer",
+                    "message": "NotebookLM no genero una respuesta utilizable.",
+                    "retryable": True,
+                },
             )
 
         references = [
@@ -884,12 +1468,23 @@ async def ask(
                 "citation_number": ref.citation_number,
                 "source_id": ref.source_id,
             }
-            for ref in result.references
+            for ref in (result.references if result is not None else [])
         ]
+        logger.info(
+            "NotebookLM chat response metrics: %s",
+            json.dumps(
+                {
+                    **request_metrics,
+                    "answer_characters": len(answer),
+                    "reference_count": len(references),
+                },
+                sort_keys=True,
+            ),
+        )
         return {
             "ok": True,
-            "answer": result.answer,
-            "conversation_id": result.conversation_id,
+            "answer": answer,
+            "conversation_id": resolved_conversation_id,
             "references": references,
         }
     except Exception as exc:  # noqa: BLE001
@@ -900,7 +1495,7 @@ async def ask(
 async def customize_notebook(
     notebook_id: str,
     body: CustomizeNotebookRequest,
-    x_notebooklm_auth: str | None = Header(default=None, alias=NOTEBOOK_AUTH_HEADER),
+    notebook_auth: dict[str, Any] | None = Depends(get_notebook_auth_payload),
 ) -> dict[str, Any]:
     """Customize notebook chat mode, persona, and response length."""
     try:
@@ -908,8 +1503,19 @@ async def customize_notebook(
         persona = body.resolved_persona()
         mode = _parse_chat_mode(body.mode) if body.mode else None
         response_length = _parse_response_length(body.response_length)
+        logger.info(
+            "NotebookLM customize request metrics: %s",
+            json.dumps(
+                {
+                    "instructions_characters": len(persona or ""),
+                    "mode": body.mode,
+                    "response_length": body.response_length,
+                },
+                sort_keys=True,
+            ),
+        )
 
-        async with await _create_client_from_header_auth(x_notebooklm_auth) as client:
+        async with await _create_client_from_notebook_auth(notebook_auth) as client:
             if persona or response_length is not None:
                 goal, implied_length = _chat_mode_defaults(mode)
                 if persona:
@@ -939,11 +1545,11 @@ async def customize_notebook(
 @app.get("/notebooks/{notebook_id}/share")
 async def get_share_status(
     notebook_id: str,
-    x_notebooklm_auth: str | None = Header(default=None, alias=NOTEBOOK_AUTH_HEADER),
+    notebook_auth: dict[str, Any] | None = Depends(get_notebook_auth_payload),
 ) -> dict[str, Any]:
     """Get sharing configuration and collaborators for a notebook."""
     try:
-        async with await _create_client_from_header_auth(x_notebooklm_auth) as client:
+        async with await _create_client_from_notebook_auth(notebook_auth) as client:
             status = await client.sharing.get_status(notebook_id)
 
         return {"ok": True, "item": _share_status_payload(status)}
@@ -955,11 +1561,11 @@ async def get_share_status(
 async def set_public_share(
     notebook_id: str,
     body: ShareSetPublicRequest,
-    x_notebooklm_auth: str | None = Header(default=None, alias=NOTEBOOK_AUTH_HEADER),
+    notebook_auth: dict[str, Any] | None = Depends(get_notebook_auth_payload),
 ) -> dict[str, Any]:
     """Enable or disable public sharing for a notebook."""
     try:
-        async with await _create_client_from_header_auth(x_notebooklm_auth) as client:
+        async with await _create_client_from_notebook_auth(notebook_auth) as client:
             status = await client.sharing.set_public(notebook_id, body.public)
 
         return {"ok": True, "item": _share_status_payload(status)}
@@ -971,12 +1577,12 @@ async def set_public_share(
 async def set_share_view_level(
     notebook_id: str,
     body: ShareSetViewLevelRequest,
-    x_notebooklm_auth: str | None = Header(default=None, alias=NOTEBOOK_AUTH_HEADER),
+    notebook_auth: dict[str, Any] | None = Depends(get_notebook_auth_payload),
 ) -> dict[str, Any]:
     """Set viewer scope (full notebook or chat-only) for shared access."""
     try:
         view_level = _parse_share_view_level(body.view_level)
-        async with await _create_client_from_header_auth(x_notebooklm_auth) as client:
+        async with await _create_client_from_notebook_auth(notebook_auth) as client:
             status = await client.sharing.set_view_level(notebook_id, view_level)
 
         return {"ok": True, "item": _share_status_payload(status)}
@@ -988,13 +1594,13 @@ async def set_share_view_level(
 async def add_share_user(
     notebook_id: str,
     body: ShareAddUserRequest,
-    x_notebooklm_auth: str | None = Header(default=None, alias=NOTEBOOK_AUTH_HEADER),
+    notebook_auth: dict[str, Any] | None = Depends(get_notebook_auth_payload),
 ) -> dict[str, Any]:
     """Share notebook with a user as viewer/editor."""
     try:
         email = _validate_email(body.email)
         permission = _parse_share_permission(body.permission)
-        async with await _create_client_from_header_auth(x_notebooklm_auth) as client:
+        async with await _create_client_from_notebook_auth(notebook_auth) as client:
             status = await client.sharing.add_user(
                 notebook_id,
                 email,
@@ -1013,13 +1619,13 @@ async def update_share_user(
     notebook_id: str,
     email: str,
     body: ShareUpdateUserRequest,
-    x_notebooklm_auth: str | None = Header(default=None, alias=NOTEBOOK_AUTH_HEADER),
+    notebook_auth: dict[str, Any] | None = Depends(get_notebook_auth_payload),
 ) -> dict[str, Any]:
     """Update an already shared user's permission."""
     try:
         valid_email = _validate_email(email)
         permission = _parse_share_permission(body.permission)
-        async with await _create_client_from_header_auth(x_notebooklm_auth) as client:
+        async with await _create_client_from_notebook_auth(notebook_auth) as client:
             status = await client.sharing.update_user(
                 notebook_id,
                 valid_email,
@@ -1035,12 +1641,12 @@ async def update_share_user(
 async def remove_share_user(
     notebook_id: str,
     email: str,
-    x_notebooklm_auth: str | None = Header(default=None, alias=NOTEBOOK_AUTH_HEADER),
+    notebook_auth: dict[str, Any] | None = Depends(get_notebook_auth_payload),
 ) -> dict[str, Any]:
     """Remove shared access for a user."""
     try:
         valid_email = _validate_email(email)
-        async with await _create_client_from_header_auth(x_notebooklm_auth) as client:
+        async with await _create_client_from_notebook_auth(notebook_auth) as client:
             status = await client.sharing.remove_user(notebook_id, valid_email)
 
         return {"ok": True, "item": _share_status_payload(status)}

@@ -1,24 +1,33 @@
 # NotebookLM API Auth Operations for VM
 
-This runbook implements secure re-login without storing Google username/password in your API.
+This runbook implements user-scoped NotebookLM auth without storing Google
+username/password in your API.
 
-## 1) One-time bootstrap
+## 1) Current VM auth mode
 
-1. On a trusted machine with browser access, run interactive login:
-   ```bash
-   notebooklm login
-   notebooklm auth check --test --json
-   ```
-2. Copy the resulting `storage_state.json` to your VM.
-3. Install the auth file on VM with strict permissions:
-   ```bash
-   /opt/notebooklm/ops/vm/install_storage_state.sh /tmp/storage_state.json
-   ```
-   This enforces:
-   - `~/.notebooklm` with mode `700`
-   - `~/.notebooklm/storage_state.json` with mode `600`
+The VM API should receive either:
 
-## 2) Start API in VM
+- `X-Myma-User-JWT`: preferred. The API validates the Supabase user JWT, loads
+  the user's encrypted NotebookLM cookies from `notebook_user_credentials`, and
+  creates a NotebookLM client for that request.
+- `X-NotebookLM-Auth`: legacy fallback. The caller sends the compact auth
+  payload returned by `POST /auth/validate-cookies`.
+
+Required VM environment:
+
+```bash
+SUPABASE_URL=...
+SUPABASE_KEY=...
+NOTEBOOK_AUTH_ENCRYPTION_KEY=...
+```
+
+## 2) One-time bootstrap for stored credentials
+
+Use the Myma NotebookLM browser extension or the credentials UI to validate
+NotebookLM cookies. That stores an encrypted per-user payload in Supabase using
+the same `NOTEBOOK_AUTH_ENCRYPTION_KEY` configured in the API.
+
+## 3) Start API in VM
 
 Ensure scripts are executable:
 
@@ -33,49 +42,31 @@ chmod +x /opt/notebooklm/ops/vm/*.sh
 For systemd, use:
 - [`ops/vm/notebooklm-api.service.example`](ops/vm/notebooklm-api.service.example)
 
-## 3) Continuous operation
+## 4) Continuous operation
 
-- Health monitor every few minutes:
+- Service health does not require user auth:
   ```bash
-  API_BASE_URL=http://127.0.0.1:8000 /opt/notebooklm/ops/vm/auth_monitor.sh
+  curl http://127.0.0.1:8000/health
   ```
-- Preventive token refresh every few hours:
+- Auth checks require a request auth header:
   ```bash
-  API_BASE_URL=http://127.0.0.1:8000 /opt/notebooklm/ops/vm/auth_refresh.sh
+  curl -H "X-Myma-User-JWT: $SUPABASE_ACCESS_TOKEN" \
+    http://127.0.0.1:8000/auth/check
   ```
 
-Cron examples:
-- [`ops/vm/cron.example`](ops/vm/cron.example)
-
-Exit codes:
-- `0`: healthy/success
-- `10`: re-auth required (expired cookies)
-- `1`: other failure
-
-## 4) Rotation runbook (when cookies expire)
+## 5) Rotation runbook (when cookies expire)
 
 If API returns `401` with `detail.reauth_required=true`:
 
-1. On trusted machine: run `notebooklm login` again.
-2. Copy the new `storage_state.json` to VM.
-3. Rotate and validate:
-   ```bash
-   API_BASE_URL=http://127.0.0.1:8000 /opt/notebooklm/ops/vm/rotate_storage_state.sh /tmp/new_storage_state.json
-   ```
-4. Re-check:
-   - `GET /auth/check` should return `200`.
+1. Re-sync NotebookLM cookies from the Myma UI or extension.
+2. Re-check with the user's `X-Myma-User-JWT`.
 
-## 5) Auth source modes
+## 6) Auth source modes
 
 The API reports auth mode in both `GET /auth/check` and `POST /auth/refresh`:
 
-- `"auth_source": "file"`:
-  - Reads from `~/.notebooklm/storage_state.json`
-  - Rotation works without API restart.
-- `"auth_source": "env"`:
-  - Using `NOTEBOOKLM_AUTH_JSON`
-  - Rotation typically needs process restart after secret update.
-  - If you run under systemd, restart with `sudo systemctl restart notebooklm-api`.
+- `"auth_source": "stored"`: resolved from `X-Myma-User-JWT` and Supabase.
+- `"auth_source": "header"`: resolved from `X-NotebookLM-Auth`.
 
 Also exposed:
 - `"restart_required_on_rotation": true|false`

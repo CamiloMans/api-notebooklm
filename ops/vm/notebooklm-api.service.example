@@ -9,7 +9,10 @@ WorkingDirectory=/opt/notebooklm
 Environment=API_HOST=0.0.0.0
 Environment=API_PORT=8000
 # Use one auth strategy:
-# 1) File auth (recommended): ~/.notebooklm/storage_state.json
+# 1) User-scoped auth from Myma JWT + Supabase stored NotebookLM cookies:
+# Environment=SUPABASE_URL=https://...
+# Environment=SUPABASE_KEY=...
+# Environment=NOTEBOOK_AUTH_ENCRYPTION_KEY=...
 # 2) Env auth (requires restart when rotating):
 # Environment=NOTEBOOKLM_AUTH_JSON={...}
 ExecStart=/opt/notebooklm/ops/vm/run_notebooklm_api.sh
