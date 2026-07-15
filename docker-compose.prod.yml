@@ -1,0 +1,25 @@
+name: api-notebooklm
+
+services:
+  api:
+    image: notebooklm-api:${IMAGE_TAG:-dev}
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: notebooklm-8010
+    env_file:
+      - ${NOTEBOOKLM_ENV_FILE:-.env}
+    restart: unless-stopped
+    mem_limit: 512m
+    cpus: 0.50
+    pids_limit: 128
+    security_opt:
+      - no-new-privileges:true
+    ports:
+      - "127.0.0.1:8010:8001"
+    logging:
+      driver: json-file
+      options:
+        max-size: "25m"
+        max-file: "4"
+
