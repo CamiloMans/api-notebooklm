@@ -25,7 +25,6 @@ from supabase import Client, create_client
 
 from notebooklm import (
     AuthError,
-    AuthTokens,
     ChatError,
     ChatGoal,
     ChatMode,
@@ -40,10 +39,11 @@ from notebooklm import (
     SourceProcessingError,
     SourceTimeoutError,
 )
-from notebooklm.auth import MINIMUM_REQUIRED_COOKIES, _is_allowed_auth_domain, fetch_tokens
+from notebooklm.auth import MINIMUM_REQUIRED_COOKIES, _is_allowed_auth_domain
 from notebooklm._chat import api as notebooklm_chat_api
 from notebooklm.paths import get_storage_path
 from notebooklm.types import source_status_to_str
+from notebook_auth_runtime import auth_tokens_from_payload, auth_tokens_from_storage_state
 from notebook_auth_store import (
     decrypt_payload,
     load_credentials,
@@ -561,9 +561,10 @@ def _base64url_decode_to_json(value: str) -> dict[str, Any]:
 
 
 def _normalize_compact_auth_payload(payload: dict[str, Any]) -> dict[str, Any]:
-    """Validate and normalize compact auth payload received from header/frontend."""
-    if payload.get("version") != 1:
-        raise ValueError(f"{NOTEBOOK_AUTH_HEADER} debe tener version=1.")
+    """Validate v1/v2 auth payloads received from headers or encrypted storage."""
+    version = payload.get("version")
+    if version not in (1, 2):
+        raise ValueError(f"{NOTEBOOK_AUTH_HEADER} debe tener version=1 o version=2.")
 
     raw_cookies = payload.get("cookies")
     if not isinstance(raw_cookies, dict):
@@ -596,12 +597,52 @@ def _normalize_compact_auth_payload(payload: dict[str, Any]) -> dict[str, Any]:
     if not cookie_names:
         cookie_names = sorted(cookies.keys())
 
-    return {
-        "version": 1,
+    normalized_payload: dict[str, Any] = {
+        "version": version,
         "cookies": cookies,
         "cookie_names": cookie_names,
         "cookie_domains": sorted(set(cookie_domains)),
     }
+
+    if version == 2:
+        raw_storage_state = payload.get("storage_state")
+        if not isinstance(raw_storage_state, dict) or not isinstance(
+            raw_storage_state.get("cookies"), list
+        ):
+            raise ValueError(
+                f"{NOTEBOOK_AUTH_HEADER} version=2 debe incluir storage_state.cookies."
+            )
+
+        storage_cookies = [
+            dict(cookie)
+            for cookie in raw_storage_state["cookies"]
+            if isinstance(cookie, dict)
+            and str(cookie.get("name") or "").strip()
+            and str(cookie.get("value") or "")
+        ]
+        storage_cookie_names = {
+            str(cookie.get("name") or "").strip() for cookie in storage_cookies
+        }
+        missing_storage_cookies = sorted(
+            MINIMUM_REQUIRED_COOKIES - storage_cookie_names
+        )
+        if missing_storage_cookies:
+            raise ValueError(
+                f"{NOTEBOOK_AUTH_HEADER} storage_state no incluye cookies obligatorias: "
+                + ", ".join(missing_storage_cookies)
+                + "."
+            )
+
+        raw_origins = raw_storage_state.get("origins")
+        normalized_payload["storage_state"] = {
+            "cookies": storage_cookies,
+            "origins": list(raw_origins) if isinstance(raw_origins, list) else [],
+        }
+        normalized_payload["account_email"] = (
+            str(payload.get("account_email") or "").strip() or None
+        )
+
+    return normalized_payload
 
 
 def _parse_netscape_cookies_text(raw_text: str) -> dict[str, Any]:
@@ -925,17 +966,12 @@ async def _create_client_from_notebook_auth(
 
     try:
         auth_payload = _normalize_compact_auth_payload(notebook_auth)
-        csrf_token, session_id = await fetch_tokens(auth_payload["cookies"])
+        auth = await auth_tokens_from_payload(auth_payload)
         _touch_stored_notebook_credentials(notebook_auth)
     except Exception as exc:  # noqa: BLE001
         _mark_stored_notebook_credentials_failure(notebook_auth, exc)
         raise
 
-    auth = AuthTokens(
-        cookies=dict(auth_payload["cookies"]),
-        csrf_token=csrf_token,
-        session_id=session_id,
-    )
     return NotebookLMClient(auth, timeout=resolved_timeout)
 
 
@@ -1121,7 +1157,7 @@ async def validate_cookies(
                 "auth_payload": None,
             }
 
-        await fetch_tokens(auth_payload["cookies"])
+        await auth_tokens_from_storage_state(storage_state)
         credentials_stored = False
         if x_myma_user_jwt and x_myma_user_jwt.strip():
             user_id = _resolve_user_id_from_jwt(x_myma_user_jwt, raise_if_missing=True)
